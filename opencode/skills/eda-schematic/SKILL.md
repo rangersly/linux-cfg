@@ -1,6 +1,6 @@
 ---
 name: eda-schematic
-description: 解析立创EDA(EasyEDA)/通用电路原理图,把元件、引脚和网络连接转为结构化文本供分析。优先支持嘉立创EDA专业版网表 .enet(JSON)。当用户提到电路原理图、schematic、立创EDA、嘉立创EDA、EasyEDA、网表、netlist、.enet/.epro/.eprj/.json 原理图文件,或需要"读懂/分析/检查/讲解"某块电路时使用。
+description: 解析立创EDA(EasyEDA)/KiCad/通用电路原理图与 PCB,把元件、引脚、网络连接和布局布线转为结构化文本供分析。支持嘉立创EDA专业版网表 .enet(JSON)、KiCad 工程 .kicad_sch/.kicad_pcb、kicad-cli(ERC/DRC/网表/Gerber)。当用户提到电路原理图、schematic、PCB、布局、布线、立创EDA、嘉立创EDA、EasyEDA、KiCad、kicad-cli、网表、netlist、.enet/.epro/.eprj/.json/.kicad_sch/.kicad_pcb 文件,或需要"读懂/分析/检查/评审/讲解"某块电路时使用。
 ---
 
 # EDA 原理图解析
@@ -13,6 +13,7 @@ description: 解析立创EDA(EasyEDA)/通用电路原理图,把元件、引脚�
 
 | 优先级 | 输入 | 解析方式 | 精度 |
 |--------|------|----------|------|
+| 0 | KiCad 工程 `.kicad_sch` / `.kicad_pcb` | `kicad-cli` 导网表 + 本 skill 脚本(见下) | 最高 |
 | 1 | 嘉立创EDA专业版网表 `.enet`(JSON,含 `version`/`components`) | JSON 结构化解析(**推荐首选**) | 最高 |
 | 2 | EasyEDA 标准版 JSON 源码 (`.json` 含 `head.docType` 或 `element` 数组) | 结构化解析 | 高 |
 | 3 | 立创EDA专业版工程 (`.epro` / `.eprj`) | 解压/提取 JSON | 高 |
@@ -29,6 +30,7 @@ description: 解析立创EDA(EasyEDA)/通用电路原理图,把元件、引脚�
 
 若用户还没有导出文件,引导其按格式操作:
 
+- **KiCad 工程**:直接给 `.kicad_sch`(原理图)和 `.kicad_pcb`(PCB)即可,无需额外导出;若用户只有 PDF,建议同时索取 `.kicad_sch`,以便 `kicad-cli` 导出权威网表。
 - **嘉立创EDA专业版 .enet 网表(首选)**:顶部菜单 `文件 > 导出 > 网表`,在弹窗中把"网表类型"选为 **嘉立创EDA(专业版)(.enet)**,可同时选页面范围,导出得到 `.enet`。该格式为 JSON,包含元件属性、引脚网络、设计规则、差分对、网络类、等长组,信息最全。
 - **EasyEDA 标准版 JSON**:原理图内 `File > EasyEDA File Source > Download` 得到 `.json`(网页版可在项目列表右键项目 `Download` 得到 zip,解压后是 `.json`)。
 - **其他网表**:原理图内 `文件 > 导出 > 网表`,类型可选 Allegro(`.tel`)、PADS(`.asc`)、Protel2(`.net`)。
@@ -37,6 +39,56 @@ description: 解析立创EDA(EasyEDA)/通用电路原理图,把元件、引脚�
 ## 2. 结构化解析
 
 拿到文件后,按类型解析。**只要用户能给 `.enet`,就优先用它**——它是 JSON,字段稳定、无歧义,优于任何纯文本网表。
+
+### KiCad 工程(`.kicad_sch` / `.kicad_pcb`)
+
+KiCad 5~10 的工程文件都是 S 表达式。脚本已兼容 PCB 的版本差异(`module`/`footprint`、新旧 `gr_arc`、keepout zone、`%R` 占位符、多种网络写法),并用 KiCad 5/6/9/10 格式的真实项目回归过。**关键认知:`.kicad_sch` 里没有网络名,也没有网络表**。
+网络关系由 wire 坐标重合、label 作用域、层次页映射、电源符号隐式连接等内部算法推导,
+自己实现必然出错。因此原理图一律先导网表,不要手工推导。
+
+**原理图 —— 先用 `kicad-cli` 导网表:**
+
+```bash
+kicad-cli sch export netlist -o /tmp/out.net --format kicadsexpr project.kicad_sch
+```
+
+拿到网表后直接用自带脚本(它会自动调用 `kicad-cli`,失败才退化为只提元件属性):
+
+```bash
+python3 scripts/kicad_to_summary.py project.kicad_sch              # Markdown 摘要
+python3 scripts/kicad_to_summary.py project.kicad_sch --net +3V3   # 查询单个网络
+python3 scripts/kicad_to_summary.py project.kicad_sch --format json
+```
+
+**PCB —— 布局布线量化分析:**
+
+```bash
+python3 scripts/kicad_to_summary.py board.kicad_pcb --pcb stats              # 板框/层/封装/走线/过孔/铣槽
+python3 scripts/kicad_to_summary.py board.kicad_pcb --pcb nets               # 按网络汇总线宽/长度/层/过孔
+python3 scripts/kicad_to_summary.py board.kicad_pcb --pcb decap              # IC 电源脚到去耦电容距离
+python3 scripts/kicad_to_summary.py board.kicad_pcb --pcb clearance --net +5V # 某网络与其它网络的最小间距
+python3 scripts/kicad_to_summary.py board.kicad_pcb --pcb pads --ref U2      # 焊盘板级绝对坐标
+python3 scripts/kicad_to_summary.py board.kicad_pcb --pcb silk,edges         # 丝印旋转/板框与铣槽
+python3 scripts/kicad_to_summary.py board.kicad_pcb --audit                  # BOM/Gerber 一致性审计
+```
+
+模块可逗号组合,例如 `--pcb stats,nets,decap`;`--format json` 输出结构化数据便于二次处理。
+
+**评审 PCB 时按 `references/pcb-review-checklist.md` 逐项走**——载流、安规间距、去耦、时钟、
+回流、可制造性、资料一致性。结论必须带实测数值(线宽/间距/长度),按 P0/P1/P2 分级。
+
+格式细节(焊盘坐标变换、SMD/THT 分层、Edge.Cuts 铣槽识别、版本差异)见
+`references/kicad-formats.md`,该文档第 5 节有 `kicad-cli` 全部命令速查。
+
+**KiCad 专属陷阱:**
+
+- 焊盘 `(at)` 是**封装内相对坐标**,必须做旋转+平移变换才是板级位置:
+  `X = fx + px·cosθ + py·sinθ`,`Y = fy − px·sinθ + py·cosθ`
+- SMD 焊盘只在一层,THT 焊盘贯穿所有层;不区分会把 B.Cu 走线误判成撞上 F.Cu 焊盘
+- 封装内丝印文字 `fp_text` 的坐标同样是相对的,文字旋转角却是绝对角;占位符要展开、隐藏文字要跳过
+- 全局库缺失时 ERC 会报几百条"符号未找到",这些不是设计错误,先过滤
+- 目录下有 `.lck` 文件说明工程正被打开,此时导出的 BOM/Gerber 可能是旧版本
+- Gerber/BOM 不会随 PCB 自动更新,必须比对时间戳和实际值(用 `--audit`)
 
 ### `.enet` 网表(嘉立创EDA专业版,首选)
 
@@ -130,6 +182,9 @@ python3 scripts/enet_to_summary.py <file.enet> --net VCC       # 查询单个网
 4. **接口与外设**:连接器、按键、LED、传感器等外部接口接线
 5. **未连接引脚 / 疑点**:`.enet` 的 `NO_CONNECT` 与 `net==""` 引脚、未命名网络、重复网络等
 
+若输入是 PCB(或同时提供了 PCB),另附**板级概况**:板框尺寸、层数/铜厚、封装与网络数、
+走线与过孔统计、铺铜与内部铣槽,以及按网络汇总的线宽和长度(用 `--pcb stats,nets`)。
+
 ## 4. 回答问题
 
 在摘要基础上回答用户的问题。常见问题与答题要点:
@@ -145,5 +200,9 @@ python3 scripts/enet_to_summary.py <file.enet> --net VCC       # 查询单个网
 - `.enet` 中 **`net: ""` 是未连接,不是网络名为空**;`$` 开头是自动网络名;`Designator` 才是位号,`Name` 常是 `={Value}` 引用需回退到 `Value`。
 - 网络标签同名即短接(尤其 `GND`/`VCC`/`3V3` 这类全局网络,可能跨多页);多页原理图的同名网络跨页相连,解析时合并。
 - 立创EDA 元件值可能放在 `value` 或 `name` 字段,两者都查。
+- **KiCad 的 `.kicad_sch` 不含网络名**,连接关系必须用 `kicad-cli sch export netlist` 获取;
+  没有 `kicad-cli` 时只能提元件属性,要明确告知用户网络关系不可用,不要臆测。
+- **KiCad 焊盘坐标是相对的**,必须做旋转平移变换;SMD 焊盘只在一层、THT 贯穿所有层。
+  细节与常见坑见 `references/kicad-formats.md`。
 - `.enet` 体积可能很大(几百元件可达 MB 级),优先用 `scripts/enet_to_summary.py` 解析而非整文件读入上下文。
 - 若解析过程中字段结构与本说明不符(版本升级等),按文件实际结构自适应,并把关键字段名的发现过程简短记录在回答里。
