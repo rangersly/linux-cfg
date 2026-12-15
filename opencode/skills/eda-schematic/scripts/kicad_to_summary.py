@@ -48,10 +48,22 @@ from kicad_sexpr import (  # noqa: E402
 # 电源/地网络识别。先剥掉层次路径前缀再匹配，
 # 例如 /Power/+24V -> +24V，/+3V3 -> +3V3
 POWER_NET_RE = re.compile(
-    r"^(\+?\d+(\.\d+)?V\d*|VCC\w*|VDD\w*|VBAT|VBUS|VIN|VSYS|AVDD|DVDD|VREF\w*"
-    r"|GND\w*|VSS\w*|AGND|DGND|PGND|VEE)",
+    r"^[+-]?("
+    r"\d+(\.\d+)?V\d*"                     # 3V3 / 5V / +24V / -12V
+    r"|P\d+V\d*"                           # P3V3 / P5V
+    r"|V\d+V\d*"                           # V3V3 / V5V
+    r"|VCC\w*|VDD\w*|VDDA|VSS\w*|VSSA"
+    r"|VEE\w*|VAA\w*|VBB\w*|VGG\w*|VPP\w*"
+    r"|VBAT\w*|VBUS\w*|VUSB\w*|VIN\w*|VSYS\w*|VREF\w*"
+    r"|V[_-]?(USB|CORE|IO|ANALOG|DIG)\w*"
+    r"|AVDD\w*|DVDD\w*"
+    r"|GND\w*|AGND\w*|DGND\w*|PGND\w*"
+    r")",
     re.I,
 )
+
+# 地网络家族（GND / AGND / DGND / PGND / VSS / VSSA ...）
+GROUND_NET_RE = re.compile(r"^[+-]?((A|D|P|S)?GND\w*|VSSA?\w*)$", re.I)
 
 # 只有位号前缀、没有数值的占位 Value，如 R50 的 Value 写成 "R"
 PLACEHOLDER_VALUE_RE = re.compile(r"^[RCUDLQJKTX]\d*$")
@@ -65,7 +77,7 @@ def base_net(net):
 def is_power_net(net):
     """判断是否电源/地网络。
 
-    除了标准命名，还要识别自动命名里的 VBAT/VDD/VCC，
+    除了标准命名，还要识别自动命名里的 VBAT/VDD/VCC 和负电源（-VAA/-12V），
     例如 CH32V307 的 Net-(U2-VBAT)。
     """
     if not net:
@@ -73,7 +85,81 @@ def is_power_net(net):
     short = base_net(net)
     if POWER_NET_RE.match(short):
         return True
-    return bool(re.search(r"(VBAT|VDD|VCC|VDDA|VSSA|AVDD|DVDD)", short, re.I))
+    return bool(re.search(
+        r"(VBAT|VDD|VCC|VDDA|VSSA|AVDD|DVDD|VEE|VAA|VBUS|VUSB)", short, re.I))
+
+
+def is_ground_net(net):
+    """判断是否地网络家族。"""
+    if not net:
+        return False
+    return bool(GROUND_NET_RE.match(base_net(net)))
+
+
+def all_nets(b):
+    """板上出现过的所有网络（走线/过孔/焊盘/铺铜），排除未连接占位网络。"""
+    nets = {s["net"] for s in b.segments if s["net"]}
+    nets |= {v["net"] for v in b.vias if v["net"]}
+    nets |= {p["net"] for f in b.footprints for p in f["pads"] if p["net"]}
+    nets |= {z["net"] for z in b.zones if z["net"] and not z.get("keepout")}
+    return sorted(n for n in nets if not n.startswith("unconnected-"))
+
+
+def arc_geometry(a, m, b):
+    """三点圆弧 → ((圆心x, 圆心y), 半径, 扫角弧度, 是否正向)，共线返回 None。"""
+    ax, ay = a
+    mx, my = m
+    bx, by = b
+    d = 2 * (ax * (by - my) + bx * (my - ay) + mx * (ay - by))
+    if abs(d) < 1e-12:
+        return None
+    a2 = ax * ax + ay * ay
+    b2 = bx * bx + by * by
+    m2 = mx * mx + my * my
+    cx = (a2 * (by - my) + b2 * (my - ay) + m2 * (ay - by)) / d
+    cy = (a2 * (mx - bx) + b2 * (ax - mx) + m2 * (bx - ax)) / d
+    r = math.hypot(ax - cx, ay - cy)
+    if r < 1e-12:
+        return None
+    ta = math.atan2(ay - cy, ax - cx)
+    tm = math.atan2(my - cy, mx - cx)
+    tb = math.atan2(by - cy, bx - cx)
+    two_pi = 2 * math.pi
+    dab = (tb - ta) % two_pi
+    dam = (tm - ta) % two_pi
+    if dab < 1e-9:
+        # 起点终点重合：只有中点也重合时才是退化零弧
+        sweep = two_pi if dam > 1e-9 else 0.0
+        positive = True
+    elif dam <= dab:
+        sweep = dab
+        positive = True
+    else:
+        sweep = two_pi - dab
+        positive = False
+    return (cx, cy), r, sweep, positive
+
+
+def arc_length(a, m, b):
+    """三点圆弧的真实弧长；共线时退回弦长。"""
+    g = arc_geometry(a, m, b)
+    return g[1] * g[2] if g else dist(a, b)
+
+
+def arc_points(a, m, b, n=4):
+    """把圆弧等角度分成 n 段折线，用于间距计算。"""
+    g = arc_geometry(a, m, b)
+    if not g or n < 1 or g[2] < 1e-9:
+        return [a, b]
+    c, r, sweep, positive = g
+    ta = math.atan2(a[1] - c[1], a[0] - c[0])
+    sign = 1.0 if positive else -1.0
+    out = [a]
+    for k in range(1, n):
+        t = ta + sign * sweep * k / n
+        out.append((c[0] + r * math.cos(t), c[1] + r * math.sin(t)))
+    out.append(b)
+    return out
 
 
 def fmt_mm(v, nd=2):
@@ -316,6 +402,8 @@ class Board:
             number = pad[1] if len(pad) > 1 else ""
             pat = attr(pad, "at") or ["0", "0"]
             px, py = float(pat[0]), float(pat[1])
+            # KiCad 的焊盘 at 角度是板级绝对角，不是相对封装的
+            pad_angle = float(pat[2]) if len(pat) > 2 else 0.0
             size = attr(pad, "size")
             # 关键：封装内坐标是相对的，必须做旋转+平移变换
             x, y = transform(fx, fy, rot, px, py)
@@ -332,6 +420,7 @@ class Board:
                 "y": y,
                 "w": float(size[0]) if len(size) > 0 else 0.0,
                 "h": float(size[1]) if len(size) > 1 else 0.0,
+                "angle": pad_angle,
                 "net": self._net_of(pad),
                 "type": pad[2] if len(pad) > 2 else "",
                 "layer": pad_layer,
@@ -365,19 +454,19 @@ class Board:
             if not a or not b:
                 continue
             out.append({
-                "a": a, "b": b,
+                "a": a, "b": b, "mid": None,
                 "w": num(node, "width", default=0.0),
                 "layer": text_of(node, "layer"),
                 "net": self._net_of(node),
                 "arc": False,
             })
-        # KiCad 7+ 支持圆弧走线，按弦长近似（会略短，输出时标注）
+        # KiCad 7+ 支持圆弧走线；保存 mid，长度按真实弧长、间距按折线逼近
         for node in children(self.root, "arc"):
             a, b = pt(node, "start"), pt(node, "end")
             if not a or not b:
                 continue
             out.append({
-                "a": a, "b": b,
+                "a": a, "b": b, "mid": pt(node, "mid"),
                 "w": num(node, "width", default=0.0),
                 "layer": text_of(node, "layer"),
                 "net": self._net_of(node),
@@ -410,7 +499,10 @@ class Board:
                 "net": self._net_of(node, prefer_name=True),
                 "layer": layer,
                 "layers": layers or ([layer] if layer else []),
-                "filled": bool(fill and len(fill) > 1 and fill[1] == "yes"),
+                "filled": bool(
+                    (fill and len(fill) > 1 and fill[1] == "yes")
+                    or find(node, "filled_polygon")
+                ),
                 # KiCad 5 的禁布区也是 zone，但 (net 0) (net_name "") 不是铺铜
                 "keepout": bool(find(node, "keepout")),
             })
@@ -515,26 +607,42 @@ def _edge_groups(b, tol=0.05):
     return list(groups.values())
 
 
-def detect_slots(b):
-    """识别内部封闭轮廓（铣槽 / 隔离槽）。
+def _edge_contours(b):
+    """把 Edge.Cuts 聚合成轮廓并判定内外。
 
-    判断依据：按端点连通聚合成轮廓后，包围盒不等于整板包围盒的那些组。
-    不能只看"图元包围盒在板框内"——非矩形板边（如收窄的板腰）会被误判成槽。
+    返回 [{"group": [...], "bbox": (x1,y1,x2,y2), "outer": bool}]。
+    判断“内部轮廓”不能只看整板包围盒——拼板有多个外框时每个外框都小于整板；
+    正确做法是看包围盒是否被另一条轮廓严格包住：被包住的是内部铣槽，否则是外框。
     """
-    bb = b.bbox()
-    if not bb:
-        return []
-    out = []
+    infos = []
     for g in _edge_groups(b):
         xs = [x for it in g for x, _ in it["all"]]
         ys = [y for it in g for _, y in it["all"]]
-        x1, x2, y1, y2 = min(xs), max(xs), min(ys), max(ys)
-        # 包围盒与整板一致 → 是外框本身，不是槽
-        if (abs(x1 - bb[0]) < 0.1 and abs(x2 - bb[2]) < 0.1
-                and abs(y1 - bb[1]) < 0.1 and abs(y2 - bb[3]) < 0.1):
-            continue
-        out.append({"bbox": (x1, y1, x2, y2), "parts": len(g)})
-    return out
+        infos.append({"group": g,
+                      "bbox": (min(xs), min(ys), max(xs), max(ys))})
+
+    tol = 0.05
+
+    def contains(outer, inner):
+        return (
+            outer[0] <= inner[0] + tol and outer[1] <= inner[1] + tol
+            and outer[2] >= inner[2] - tol and outer[3] >= inner[3] - tol
+            and (inner[0] - outer[0] > tol or inner[1] - outer[1] > tol
+                 or outer[2] - inner[2] > tol or outer[3] - inner[3] > tol)
+        )
+
+    for i, info in enumerate(infos):
+        info["outer"] = not any(
+            j != i and contains(infos[j]["bbox"], info["bbox"])
+            for j in range(len(infos))
+        )
+    return infos
+
+
+def detect_slots(b):
+    """识别内部封闭轮廓（铣槽 / 隔离槽）。"""
+    return [{"bbox": info["bbox"], "parts": len(info["group"])}
+            for info in _edge_contours(b) if not info["outer"]]
 
 
 
@@ -560,14 +668,14 @@ def report_stats(b):
 
     n_arc = sum(1 for s in b.segments if s["arc"])
     out.append(f"- 走线：**{len(b.segments)}** 段"
-               + (f"（含 {n_arc} 段圆弧，长度按弦长近似）" if n_arc else ""))
+               + (f"（含 {n_arc} 段圆弧，长度按弧长计算）" if n_arc else ""))
 
     vg = Counter(f"{v['size']}/{v['drill']}" for v in b.vias)
     out.append(f"- 过孔：**{len(b.vias)}** 个"
                + (f"（{'，'.join(f'{k} mm: {c}' for k, c in vg.most_common())}）"
                   if vg else ""))
     # GND 缝合过孔占比是双面回流质量的粗略指标
-    gnd_vias = sum(1 for v in b.vias if v["net"] and base_net(v["net"]) == "GND")
+    gnd_vias = sum(1 for v in b.vias if is_ground_net(v["net"]))
     if b.vias:
         out.append(f"- GND 缝合过孔：{gnd_vias} 个"
                    f"（占 {gnd_vias / len(b.vias) * 100:.0f}%）")
@@ -604,7 +712,10 @@ def report_nets(b, only=None):
         a = agg.setdefault(n, {"w": set(), "len": 0.0, "layers": set(),
                                "n": 0, "vias": 0})
         a["w"].add(round(s["w"], 3))
-        a["len"] += dist(s["a"], s["b"])
+        if s["arc"] and s.get("mid"):
+            a["len"] += arc_length(s["a"], s["mid"], s["b"])
+        else:
+            a["len"] += dist(s["a"], s["b"])
         a["layers"].add(s["layer"])
         a["n"] += 1
     for v in b.vias:
@@ -650,10 +761,11 @@ def report_pads(b, ref=None):
 def report_decap(b, warn_mm=5.0):
     """IC 电源引脚到最近去耦电容的距离——判断去耦是否就近。
 
-    只检查 U* 器件：继电器线圈、LED、二极管不需要就近去耦，
+    只检查 U*/IC* 器件：继电器线圈、LED、二极管不需要就近去耦，
     否则会产生大量无意义的"距离过远"告警。
+    候选电容必须自身有焊盘接在该电源网络上，不能随便拿一个接地电容充数。
     """
-    caps = [f for f in b.footprints if re.match(r"^C\d", f["ref"])]
+    caps = [f for f in b.footprints if re.match(r"^(C|CAP)\d", f["ref"])]
     rows = []
     for f in b.footprints:
         # 只检查 IC：位号可能是 U* 或 IC*（老设计常用 IC1、IC2）
@@ -662,14 +774,18 @@ def report_decap(b, warn_mm=5.0):
         for p in f["pads"]:
             if not is_power_net(p["net"]):
                 continue
-            # GND 脚不单独检查：地回流靠平面，不由单个电容位置决定
-            if base_net(p["net"]).upper().startswith("GND"):
+            # 地脚不单独检查：地回流靠平面，不由单个电容位置决定
+            if is_ground_net(p["net"]):
                 continue
             best = None
             for c in caps:
+                # 该电容必须在同一电源轨上（至少一个焊盘同网络）
+                on_rail = any(cp["net"] == p["net"] for cp in c["pads"])
+                if not on_rail:
+                    continue
                 for cp in c["pads"]:
-                    # 只认接在同一电源网络或地网络上的电容焊盘
-                    if cp["net"] != p["net"] and base_net(cp["net"] or "") != "GND":
+                    # 只看该电容连接到此电源轨或地的焊盘
+                    if cp["net"] != p["net"] and not is_ground_net(cp["net"]):
                         continue
                     d = dist((p["x"], p["y"]), (cp["x"], cp["y"]))
                     if best is None or d < best[0]:
@@ -704,23 +820,50 @@ def report_decap(b, warn_mm=5.0):
 def net_shapes(b, net):
     """把某网络的所有几何要素统一成 (端点A, 端点B, 半径, 层)。
 
-    走线用两端点 + 半线宽；过孔/焊盘退化为点 + 半径（近似为圆）。
+    走线用两端点 + 半线宽；圆弧拆成折线；
+    焊盘用长轴线段 + 短边半径近似圆角长条（stadium），比内切圆准确得多；
+    过孔退化为点 + 半径。
     """
     shapes = []
     for s in b.segments:
-        if s["net"] == net:
-            shapes.append((s["a"], s["b"], s["w"] / 2, s["layer"]))
+        if s["net"] != net:
+            continue
+        layer, r = s["layer"], s["w"] / 2
+        if s["arc"] and s.get("mid"):
+            g = arc_geometry(s["a"], s["mid"], s["b"])
+            # 按每段不超过 22.5° 自适应细分，避免大半径圆弧折线误差过大
+            n = min(16, max(2, int(math.ceil(g[2] / (math.pi / 8))))) if g else 1
+            pts_list = arc_points(s["a"], s["mid"], s["b"], n=n)
+            for p, q in zip(pts_list, pts_list[1:]):
+                shapes.append((p, q, r, layer))
+        else:
+            shapes.append((s["a"], s["b"], r, layer))
     for v in b.vias:
         if v["net"] == net:
             shapes.append(((v["x"], v["y"]), (v["x"], v["y"]),
                            v["size"] / 2, None))
     for f in b.footprints:
         for p in f["pads"]:
-            if p["net"] == net:
-                # 焊盘用短边半径（内切圆）近似：
-                # LQFP 焊盘 1.475×0.3 若按长边算半径会得出"相邻引脚重叠"的错误结论
+            if p["net"] != net:
+                continue
+            w, h = p["w"], p["h"]
+            r = min(w, h) / 2
+            long_side = max(w, h)
+            if long_side > min(w, h) + 1e-6:
+                half = (long_side - min(w, h)) / 2
+                ang = math.radians(p.get("angle", 0.0))
+                if w >= h:
+                    # 长边沿焊盘局部 x 轴，按绝对角度旋转
+                    dx, dy = math.cos(ang), -math.sin(ang)
+                else:
+                    # 长边沿焊盘局部 y 轴
+                    dx, dy = math.sin(ang), math.cos(ang)
+                a = (p["x"] - dx * half, p["y"] - dy * half)
+                c = (p["x"] + dx * half, p["y"] + dy * half)
+                shapes.append((a, c, r, p["layer"]))
+            else:
                 shapes.append(((p["x"], p["y"]), (p["x"], p["y"]),
-                               min(p["w"], p["h"]) / 2, p["layer"]))
+                               r, p["layer"]))
     return shapes
 
 
@@ -794,12 +937,13 @@ def net_gap(b, n1, n2):
 
 
 def report_clearance(b, net=None):
+    note = "- 注：仅统计走线 / 过孔 / 焊盘，不含铺铜区域（zone）与板边距离。"
     if net:
         out = [f"## 间距检查：`{net}` 与其它网络", ""]
-        others = sorted(
-            {s["net"] for s in b.segments if s["net"] and s["net"] != net}
-            | {v["net"] for v in b.vias if v["net"] and v["net"] != net}
-        )
+        actual = all_nets(b)
+        if net not in actual:
+            return out + [f"- 未找到网络 `{net}`", ""]
+        others = [n for n in actual if n != net]
         rows = []
         for o in others:
             d, where = net_gap(b, net, o)
@@ -811,11 +955,12 @@ def report_clearance(b, net=None):
         for d, o, where in rows[:30]:
             out.append(f"| `{o}` | {d:.2f} | {where[0]} / {where[1]} |")
         out.append("")
+        out.append(note)
+        out.append("")
         return out
 
     # 未指定网络：扫描电源/地网络两两之间的最小间距
-    hot = [n for n in sorted({s["net"] for s in b.segments if s["net"]})
-           if is_power_net(n)]
+    hot = [n for n in all_nets(b) if is_power_net(n)]
     out = ["## 间距检查：电源 / 地网络两两最小间距", ""]
     if not hot:
         return out + ["- 未识别到电源/地网络", ""]
@@ -826,6 +971,8 @@ def report_clearance(b, net=None):
             d, _ = net_gap(b, a, c)
             if d < float("inf"):
                 out.append(f"| `{a}` | `{c}` | {d:.2f} |")
+    out.append("")
+    out.append(note)
     out.append("")
     return out
 
@@ -845,13 +992,28 @@ def _is_hidden(node):
 def report_silk(b):
     """列出丝印文字及旋转角，揪出装壳后倒读的文字。
 
+    兼容两代写法：
+      - 较新版本（KiCad 8+）：位号/值在 `(property "Reference"/"Value" "文本" (at ...))`
+      - KiCad 5/6：在 `(fp_text reference/value/user "文本" (at ...))`
     注意：
-      - 封装内 fp_text 的坐标是相对封装原点的，必须做旋转+平移到板坐标
+      - 封装内文字的坐标是相对封装原点的，必须做旋转+平移到板坐标
+      - 文字旋转角是绝对角，不要再叠加封装旋转角
       - `${REFERENCE}`/`%R`、`${VALUE}`/`%V` 是占位符，要按所属封装展开
       - 带 hide 的文字不参与丝印检查
-      - KiCad 5 的封装节点叫 module，KiCad 6+ 叫 footprint
     """
     rows = []
+    seen = set()
+
+    def add_row(text, x, y, rot, layer):
+        text = str(text).replace("\r", " ").replace("\n", " ")
+        if not text:
+            return
+        key = (text, round(x, 3), round(y, 3), round(rot % 360, 2), layer)
+        if key in seen:
+            return
+        seen.add(key)
+        rows.append((text, x, y, rot, layer))
+
     for node in children(b.root, "gr_text"):
         layer = text_of(node, "layer")
         if not layer or "SilkS" not in layer or _is_hidden(node):
@@ -859,8 +1021,8 @@ def report_silk(b):
         at = attr(node, "at")
         if not at or len(at) < 2:
             continue
-        rows.append((node[1], float(at[0]), float(at[1]),
-                     float(at[2]) if len(at) > 2 else 0.0, layer))
+        add_row(node[1], float(at[0]), float(at[1]),
+                float(at[2]) if len(at) > 2 else 0.0, layer)
 
     for kind in ("footprint", "module"):
         for node in children(b.root, kind):
@@ -870,19 +1032,39 @@ def report_silk(b):
             p = props(node)
             ref = p.get("Reference", "") or ""
             val = p.get("Value", "") or ""
+
+            def expand(raw):
+                return (str(raw)
+                        .replace("${REFERENCE}", ref).replace("${VALUE}", val)
+                        .replace("%R", ref).replace("%V", val))
+
+            # 较新版本（KiCad 8+）：property "Reference" / "Value"
+            for prop in children(node, "property"):
+                if len(prop) < 3 or prop[1] not in ("Reference", "Value"):
+                    continue
+                layer = text_of(prop, "layer")
+                if not layer or "SilkS" not in layer or _is_hidden(prop):
+                    continue
+                tat = attr(prop, "at") or ["0", "0"]
+                if len(tat) < 2:
+                    continue
+                x, y = transform(fx, fy, frot, float(tat[0]), float(tat[1]))
+                add_row(expand(prop[2]), x, y,
+                        float(tat[2]) if len(tat) > 2 else 0.0, layer)
+
+            # KiCad 5/6：fp_text reference / value / user
             for t in children(node, "fp_text"):
-                if len(t) < 3 or t[1] != "user":
+                if len(t) < 3 or t[1] not in ("reference", "value", "user"):
                     continue
                 layer = text_of(t, "layer")
                 if not layer or "SilkS" not in layer or _is_hidden(t):
                     continue
                 tat = attr(t, "at") or ["0", "0"]
+                if len(tat) < 2:
+                    continue
                 x, y = transform(fx, fy, frot, float(tat[0]), float(tat[1]))
-                text = str(t[2])
-                text = (text.replace("${REFERENCE}", ref).replace("${VALUE}", val)
-                            .replace("%R", ref).replace("%V", val))
-                rot = float(tat[2]) if len(tat) > 2 else 0.0
-                rows.append((text, x, y, rot, layer))
+                add_row(expand(t[2]), x, y,
+                        float(tat[2]) if len(tat) > 2 else 0.0, layer)
 
     if not rows:
         return ["## 丝印文字", "", "- 未找到丝印文字", ""]
@@ -893,10 +1075,11 @@ def report_silk(b):
     odd = 0
     for text, x, y, rot, layer in rows:
         r = rot % 360
-        flag = r in (180.0, 270.0)
+        flag = abs(r - 180.0) <= 0.5 or abs(r - 270.0) <= 0.5
         if flag:
             odd += 1
-        out.append(f"| {text} | {x:.1f} | {y:.1f} | {r:g}°"
+        safe = text.replace("|", "\\|")
+        out.append(f"| {safe} | {x:.1f} | {y:.1f} | {r:g}°"
                    f"{' ⚠️' if flag else ''} | {layer} |")
     out.append("")
     if odd:
@@ -916,15 +1099,10 @@ def report_edges(b):
     out.append("")
     out.append("| 轮廓 | 图元数 | 坐标范围 | 说明 |")
     out.append("|---|---|---|---|")
-    for g in _edge_groups(b):
-        xs = [x for it in g for x, _ in it["all"]]
-        ys = [y for it in g for _, y in it["all"]]
-        x1, x2, y1, y2 = min(xs), max(xs), min(ys), max(ys)
-        is_outer = bool(
-            bb and abs(x1 - bb[0]) < 0.1 and abs(x2 - bb[2]) < 0.1
-            and abs(y1 - bb[1]) < 0.1 and abs(y2 - bb[3]) < 0.1
-        )
-        desc = "外框" if is_outer else "内部铣槽 / 隔离槽"
+    for info in _edge_contours(b):
+        g = info["group"]
+        x1, y1, x2, y2 = info["bbox"]
+        desc = "外框" if info["outer"] else "内部铣槽 / 隔离槽"
         kinds = "/".join(sorted({it["type"] for it in g}))
         out.append(f"| {kinds} | {len(g)} | x {x1:.1f}~{x2:.1f}, "
                    f"y {y1:.1f}~{y2:.1f} | {desc} |")
@@ -982,11 +1160,13 @@ def report_audit(b):
     bom_files = sorted(proj.rglob("*.csv"))
     if not bom_files:
         out.append("- BOM：未找到 CSV")
+    found_bom = False
     pcb_map = {f["ref"]: (f["value"], f["lib"]) for f in b.footprints if f["ref"]}
     for bom in bom_files:
         bm = load_bom(bom)
         if not bm:
             continue
+        found_bom = True
         out.append(f"- BOM：`{bom.relative_to(proj)}`，"
                    f"修改时间 {fmt_time(bom.stat().st_mtime)}")
         if bom.stat().st_mtime < pcb_mtime:
@@ -1005,6 +1185,8 @@ def report_audit(b):
                 diff += 1
         if not diff:
             out.append("  - ✅ 值与封装一致")
+    if bom_files and not found_bom:
+        out.append(f"- BOM：发现 {len(bom_files)} 个 CSV，但无法识别位号列")
 
     # 2. 占位值检查（Value 只写了前缀，如 "R"）
     ph = [f for f in b.footprints
@@ -1158,11 +1340,19 @@ def main():
     p = Path(args.path)
     if not p.exists():
         sys.exit(f"文件不存在：{p}")
+    if p.is_dir():
+        sys.exit(f"输入是目录而不是文件：{p}")
+    suffix = p.suffix.lower()
+    if suffix not in (".kicad_pcb", ".kicad_sch"):
+        sys.exit(f"不支持的文件类型：{p.suffix}（仅支持 .kicad_sch / .kicad_pcb）")
 
-    if p.suffix.lower() == ".kicad_pcb":
+    if suffix == ".kicad_pcb":
         board = Board(p)
         if args.format == "json":
-            lines = json.dumps(board_to_dict(board), ensure_ascii=False, indent=2)
+            data = board_to_dict(board)
+            if args.audit:
+                data["audit"] = report_audit(board)
+            lines = json.dumps(data, ensure_ascii=False, indent=2)
         else:
             mods = [m.strip() for m in args.pcb.split(",") if m.strip()] or ["stats"]
             out = []
@@ -1179,6 +1369,8 @@ def main():
     else:
         data, err = sch_summary(p)
         if args.format == "json":
+            if err:
+                data = dict(data, warning=err)
             lines = json.dumps(data, ensure_ascii=False, indent=2)
         else:
             lines = "\n".join(render_sch(data, args.net, err))

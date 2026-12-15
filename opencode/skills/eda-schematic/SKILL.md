@@ -85,7 +85,9 @@ python3 scripts/kicad_to_summary.py board.kicad_pcb --audit                  # B
 - 焊盘 `(at)` 是**封装内相对坐标**,必须做旋转+平移变换才是板级位置:
   `X = fx + px·cosθ + py·sinθ`,`Y = fy − px·sinθ + py·cosθ`
 - SMD 焊盘只在一层,THT 焊盘贯穿所有层;不区分会把 B.Cu 走线误判成撞上 F.Cu 焊盘
-- 封装内丝印文字 `fp_text` 的坐标同样是相对的,文字旋转角却是绝对角;占位符要展开、隐藏文字要跳过
+- 封装内丝印文字(`property "Reference"/"Value"` 或 `fp_text`)坐标同样是相对的,旋转角却是绝对角;占位符要展开、隐藏文字要跳过
+- `--pcb clearance` 只算走线/过孔/焊盘,不含铺铜与板边;数值是几何近似,详见 `references/kicad-formats.md` 第 8 节
+- `--pcb decap` 的候选电容必须真的接在同一电源轨上;距离是焊盘中心直线距离,5mm 只是经验阈值
 - 全局库缺失时 ERC 会报几百条"符号未找到",这些不是设计错误,先过滤
 - 目录下有 `.lck` 文件说明工程正被打开,此时导出的 BOM/Gerber 可能是旧版本
 - Gerber/BOM 不会随 PCB 自动更新,必须比对时间戳和实际值(用 `--audit`)
