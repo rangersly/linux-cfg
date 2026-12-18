@@ -1,6 +1,6 @@
 # Handoff: <topic>
 
-> Project: <project> · Written: <YYYY-MM-DD HH:MM> · Branch: <branch> @ <short HEAD> · Source session: <session id or unknown>
+> Directory: <absolute path> · Written: <YYYY-MM-DD HH:MM> · Branch: <branch> @ <short HEAD> · Source session: <session id or unknown>
 
 ## 0. 接收方协议 / Protocol for the receiving agent
 
