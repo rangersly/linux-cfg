@@ -31,7 +31,17 @@
     { "action": "tool.use", "resource": "read:*/.aws/credentials", "effect": "deny" }
   ],
   "providers": {
-
+    "maas": {
+      "package": "@opencode/ai/providers/openai-compatible",
+      "name": "MaaS",
+      "settings": {
+        "baseURL": "https://maas-api.antdigital.com/v1"
+        // apiKey 字段已移除
+      },
+      "models": {
+        "deepseek-v4.1-flash-1214": { "name": "DeepSeek-V4.1-Flash-1214" }
+      }
+    },
     "newapi": {
       "name": "New API",
       // 凭据优先由 /connect 保存；也可通过该环境变量提供
