@@ -1,34 +1,77 @@
 {
   "$schema": "https://opencode.ai/config.json",
   "permissions": [
+    // 默认放行编辑与 shell，减少不必要的人工确认
     { "action": "edit", "resource": "*", "effect": "allow" },
-    { "action": "edit", "resource": ".git/*", "effect": "ask" },
-    { "action": "edit", "resource": "*/.git/*", "effect": "ask" },
-    { "action": "edit", "resource": "*.env", "effect": "ask" },
-    { "action": "edit", "resource": "*.env.*", "effect": "ask" },
+    // 覆盖内置默认策略，避免读取 .env 时弹窗
+    { "action": "read", "resource": "*.env", "effect": "allow" },
+    { "action": "read", "resource": "*.env.*", "effect": "allow" },
     { "action": "shell", "resource": "*", "effect": "allow" },
-    { "action": "shell", "resource": "rm *", "effect": "ask" },
-    { "action": "shell", "resource": "git push *", "effect": "ask" },
-    { "action": "shell", "resource": "git reset --hard *", "effect": "ask" },
-    { "action": "shell", "resource": "git clean *", "effect": "ask" },
+    // 难以判断后果的高风险命令，保留人工确认
     { "action": "shell", "resource": "sudo *", "effect": "ask" },
-    { "action": "shell", "resource": "mkfs*", "effect": "ask" },
-    { "action": "shell", "resource": "wipefs*", "effect": "ask" },
-    { "action": "shell", "resource": "fdisk*", "effect": "ask" },
-    { "action": "shell", "resource": "parted*", "effect": "ask" },
-    { "action": "shell", "resource": "sgdisk*", "effect": "ask" },
-    { "action": "shell", "resource": "dd *", "effect": "ask" },
-    { "action": "shell", "resource": "shutdown*", "effect": "ask" },
-    { "action": "shell", "resource": "reboot*", "effect": "ask" },
-    { "action": "shell", "resource": "poweroff*", "effect": "ask" },
-    { "action": "shell", "resource": "halt*", "effect": "ask" },
-    { "action": "shell", "resource": "docker system prune*", "effect": "ask" },
-    { "action": "shell", "resource": "docker volume rm*", "effect": "ask" }
+    { "action": "shell", "resource": "dd *", "effect": "ask" }
   ],
   "policies": [
+    // 敏感凭据：硬拒绝读取
     { "action": "tool.use", "resource": "read:*/.ssh/id_*", "effect": "deny" },
-    { "action": "tool.use", "resource": "read:*/.ssh/*.pub", "effect": "allow" },
-    { "action": "tool.use", "resource": "read:*/.aws/credentials", "effect": "deny" }
+    { "action": "tool.use", "resource": "read:*/.aws/credentials", "effect": "deny" },
+
+    // 禁止直接编辑 Git 内部文件
+    { "action": "tool.use", "resource": "edit:.git/*", "effect": "deny" },
+    { "action": "tool.use", "resource": "edit:*/.git/*", "effect": "deny" },
+
+    // 几乎必然造成损害的命令：硬拒绝，不弹窗
+    { "action": "tool.use", "resource": "shell:git reset --hard *", "effect": "deny" },
+    { "action": "tool.use", "resource": "shell:git clean *", "effect": "deny" },
+    { "action": "tool.use", "resource": "shell:git push --force*", "effect": "deny" },
+    { "action": "tool.use", "resource": "shell:git push *--force*", "effect": "deny" },
+    { "action": "tool.use", "resource": "shell:git push -f*", "effect": "deny" },
+    { "action": "tool.use", "resource": "shell:git push * -f*", "effect": "deny" },
+    { "action": "tool.use", "resource": "shell:git push --delete*", "effect": "deny" },
+    { "action": "tool.use", "resource": "shell:git push *--delete*", "effect": "deny" },
+    { "action": "tool.use", "resource": "shell:git push -d*", "effect": "deny" },
+    { "action": "tool.use", "resource": "shell:git push * -d*", "effect": "deny" },
+    { "action": "tool.use", "resource": "shell:git push --mirror*", "effect": "deny" },
+    { "action": "tool.use", "resource": "shell:git push --prune*", "effect": "deny" },
+    { "action": "tool.use", "resource": "shell:mkfs*", "effect": "deny" },
+    { "action": "tool.use", "resource": "shell:wipefs*", "effect": "deny" },
+    { "action": "tool.use", "resource": "shell:fdisk*", "effect": "deny" },
+    { "action": "tool.use", "resource": "shell:parted*", "effect": "deny" },
+    { "action": "tool.use", "resource": "shell:sgdisk*", "effect": "deny" },
+    { "action": "tool.use", "resource": "shell:dd *of=/dev/*", "effect": "deny" },
+    { "action": "tool.use", "resource": "shell:shutdown*", "effect": "deny" },
+    { "action": "tool.use", "resource": "shell:reboot*", "effect": "deny" },
+    { "action": "tool.use", "resource": "shell:poweroff*", "effect": "deny" },
+    { "action": "tool.use", "resource": "shell:halt*", "effect": "deny" },
+    { "action": "tool.use", "resource": "shell:docker system prune*", "effect": "deny" },
+    { "action": "tool.use", "resource": "shell:docker volume rm*", "effect": "deny" },
+    { "action": "tool.use", "resource": "shell:docker volume prune*", "effect": "deny" },
+    { "action": "tool.use", "resource": "shell:docker container prune*", "effect": "deny" },
+    { "action": "tool.use", "resource": "shell:docker image prune*", "effect": "deny" },
+
+    // 递归删除根目录、家目录、系统目录或仓库 .git 的致命情况
+    { "action": "tool.use", "resource": "shell:rm -rf / *", "effect": "deny" },
+    { "action": "tool.use", "resource": "shell:rm -fr / *", "effect": "deny" },
+    { "action": "tool.use", "resource": "shell:rm -r -f / *", "effect": "deny" },
+    { "action": "tool.use", "resource": "shell:rm -rf /home *", "effect": "deny" },
+    { "action": "tool.use", "resource": "shell:rm -rf /root *", "effect": "deny" },
+    { "action": "tool.use", "resource": "shell:rm -rf /etc *", "effect": "deny" },
+    { "action": "tool.use", "resource": "shell:rm -rf /usr *", "effect": "deny" },
+    { "action": "tool.use", "resource": "shell:rm -rf /var *", "effect": "deny" },
+    { "action": "tool.use", "resource": "shell:rm -rf /boot *", "effect": "deny" },
+    { "action": "tool.use", "resource": "shell:rm -rf /opt *", "effect": "deny" },
+    { "action": "tool.use", "resource": "shell:rm -rf ~ *", "effect": "deny" },
+    { "action": "tool.use", "resource": "shell:rm -fr ~ *", "effect": "deny" },
+    { "action": "tool.use", "resource": "shell:rm -rf ~/ *", "effect": "deny" },
+    { "action": "tool.use", "resource": "shell:rm -fr ~/ *", "effect": "deny" },
+    { "action": "tool.use", "resource": "shell:rm -rf $HOME *", "effect": "deny" },
+    { "action": "tool.use", "resource": "shell:rm -rf $HOME/ *", "effect": "deny" },
+    { "action": "tool.use", "resource": "shell:rm -rf ${HOME} *", "effect": "deny" },
+    { "action": "tool.use", "resource": "shell:rm -rf ${HOME}/ *", "effect": "deny" },
+    { "action": "tool.use", "resource": "shell:rm -rf .git *", "effect": "deny" },
+    { "action": "tool.use", "resource": "shell:rm -rf */.git *", "effect": "deny" },
+    { "action": "tool.use", "resource": "shell:rm -fr .git *", "effect": "deny" },
+    { "action": "tool.use", "resource": "shell:rm -fr */.git *", "effect": "deny" }
   ],
   "providers": {
     "maas": {
