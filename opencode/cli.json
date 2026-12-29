@@ -20,6 +20,8 @@
     "sidebar": "hide",
     "scrollbar": false,
     "thinking": "hide",
+    "grouping": "auto",
+    "verbosity": "medium",
     "tps": true
   },
   "terminal": {
