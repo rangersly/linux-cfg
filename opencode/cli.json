@@ -21,7 +21,7 @@
     "scrollbar": false,
     "thinking": "hide",
     "grouping": "auto",
-    "verbosity": "medium",
+    "verbosity": "low",
     "tps": true
   },
   "terminal": {
